@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, CheckCircle2, ExternalLink, MapPin, RefreshCw, Send, Sparkles } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Loader2, ExternalLink, MapPin, RefreshCw, Send, Sparkles } from 'lucide-react';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
@@ -76,6 +76,31 @@ export function CaseCard({ c, batchId, cfg, status, onSubmitted, onNeedsLogin })
   const [ack, setAck] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [submit, setSubmit] = useState({ phase: 'idle' }); // idle | running | done | error
+  const [coords, setCoords] = useState({ lat: c.lat ?? null, lon: c.lon ?? null });
+  const [geo, setGeo] = useState({ state: 'idle' }); // idle | checking | ok | bad | unavailable
+
+  // Same check tvarkaumiesta.lt runs on its address field: typos in the street name come back
+  // corrected, unknown places come back as just a city. Typed or GPS-less addresses take the
+  // address point as coordinates; EXIF GPS stays when it is close to the address.
+  const checkAddress = async (value = address) => {
+    const q = value.trim();
+    if (!q) return setGeo({ state: 'idle' });
+    setGeo({ state: 'checking', q });
+    try {
+      const g = await (await postJson('api/geocode', { address: q })).json();
+      if (!g.found) return setGeo({ state: 'unavailable', q });
+      setGeo({ state: g.ok ? 'ok' : 'bad', q, g });
+      if (g.ok) setCoords(c.lat != null && distanceM(c.lat, c.lon, g.lat, g.lon) <= 150 ? { lat: c.lat, lon: c.lon } : { lat: g.lat, lon: g.lon });
+    } catch {
+      setGeo({ state: 'unavailable', q });
+    }
+  };
+  useEffect(() => { checkAddress(); /* eslint-disable-next-line */ }, []);
+  const geoStale = geo.q !== address.trim();
+  const useSuggested = () => {
+    setAddress(geo.g.address);
+    setGeo(x => ({ ...x, q: geo.g.address }));
+  };
 
   const dt = `${date} ${time}`;
   const plateVal = plate.toUpperCase().replace(/\s+/g, '');
@@ -87,12 +112,13 @@ export function CaseCard({ c, batchId, cfg, status, onSubmitted, onNeedsLogin })
     if (!date) n.push('data');
     if (!time) n.push('laikas');
     if (!address.trim()) n.push('adresas');
+    else if (geo.state === 'bad' && !geoStale) n.push('atpažįstamas adresas');
     if (!PLATE_RE.test(plateVal)) n.push('valstybinis numeris');
     if (!desc.trim()) n.push('aprašymas');
     if (!photos.length) n.push('bent viena nuotrauka');
     if (tooOld && !ack) n.push('patvirtinimas dėl 30 d. ribos');
     return n;
-  }, [date, time, address, plateVal, desc, photos, tooOld, ack]);
+  }, [date, time, address, geo, geoStale, plateVal, desc, photos, tooOld, ack]);
 
   const soft = [];
   if (!viols.length) soft.push('nepažymėtas nė vienas pažeidimas');
@@ -105,13 +131,31 @@ export function CaseCard({ c, batchId, cfg, status, onSubmitted, onNeedsLogin })
   };
   // Keep the description in step with the fields until the user edits it by hand.
   const [descTouched, setDescTouched] = useState(false);
-  useEffect(() => { if (!descTouched && !c.pending) regen(); /* eslint-disable-next-line */ }, [viols, plateVal, photos.length]);
+  useEffect(() => { if (!descTouched && !c.pending) regen(); /* eslint-disable-next-line */ }, [viols, photos.length]);
+  // Date, time, address and plate typed into the form flow into the description: rebuilt
+  // when untouched, otherwise the old value is swapped in place so hand edits survive.
+  const shown = useRef({ date, time, address: address.trim(), plate: plateVal });
+  useEffect(() => {
+    const prev = shown.current;
+    const next = { date, time, address: address.trim(), plate: plateVal };
+    const changed = Object.keys(next).filter(k => next[k] && next[k] !== prev[k]);
+    if (!changed.length) return;
+    shown.current = { ...prev, ...Object.fromEntries(changed.map(k => [k, next[k]])) };
+    if (descTouched) {
+      setDesc(d => changed.reduce((s, k) => (prev[k] ? s.split(prev[k]).join(next[k]) : s), d));
+      return;
+    }
+    if (c.pending) return;
+    const t = setTimeout(regen, 400);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line
+  }, [date, time, address, plateVal]);
 
   const doSubmit = async () => {
     setConfirmOpen(false);
     setSubmit({ phase: 'running', at: 0 });
     await postStream('api/submit', {
-      batchId, caseId: c.id, time: dt, address, lat: c.lat, lon: c.lon, plate: plateVal,
+      batchId, caseId: c.id, time: dt, address, lat: coords.lat, lon: coords.lon, plate: plateVal,
       description: desc, photoIdx: photos, violations: viols, ackOld: ack,
     }, ev => {
       if (ev.type === 'stage') setSubmit(s => ({ ...s, at: SUBMIT_STAGES.indexOf(ev.stage) }));
@@ -135,8 +179,8 @@ export function CaseCard({ c, batchId, cfg, status, onSubmitted, onNeedsLogin })
           Atvejis {c.id + 1}{c.vehicle && <span className="font-normal text-muted-foreground">– {c.vehicle}</span>}
           {done && <Badge className="bg-success text-white"><CheckCircle2 /> Pateikta</Badge>}
         </CardTitle>
-        {c.lat != null
-          ? <a className="flex items-center gap-1 text-sm text-primary hover:underline" href={`https://www.openstreetmap.org/?mlat=${c.lat}&mlon=${c.lon}#map=19/${c.lat}/${c.lon}`} target="_blank" rel="noopener"><MapPin className="size-4" /> žemėlapis</a>
+        {coords.lat != null
+          ? <a className="flex items-center gap-1 text-sm text-primary hover:underline" href={`https://www.openstreetmap.org/?mlat=${coords.lat}&mlon=${coords.lon}#map=19/${coords.lat}/${coords.lon}`} target="_blank" rel="noopener"><MapPin className="size-4" /> žemėlapis</a>
           : <span className="text-sm text-muted-foreground">be GPS</span>}
       </CardHeader>
       <CardContent className="space-y-4">
@@ -166,7 +210,11 @@ export function CaseCard({ c, batchId, cfg, status, onSubmitted, onNeedsLogin })
             <Field label="Pažeidimo data" invalid={!date}><Input type="date" value={date} onChange={e => setDate(e.target.value)} aria-invalid={!date} /></Field>
             <Field label="Laikas" invalid={!time}><Input type="time" value={time} onChange={e => setTime(e.target.value)} aria-invalid={!time} /></Field>
           </div>
-          <Field label="Adresas" invalid={!address.trim()}><Input value={address} onChange={e => setAddress(e.target.value)} aria-invalid={!address.trim()} /></Field>
+          <Field label="Adresas" invalid={!address.trim() || (geo.state === 'bad' && !geoStale)}>
+            <Input value={address} onChange={e => setAddress(e.target.value)} onBlur={() => geoStale && checkAddress()}
+              aria-invalid={!address.trim() || (geo.state === 'bad' && !geoStale)} />
+            <AddressCheck geo={geo} stale={geoStale} typed={address.trim()} onUse={useSuggested} />
+          </Field>
           <Field label="Valstybinis numeris" invalid={!PLATE_RE.test(plateVal)}>
             <Input value={plate} onChange={e => setPlate(e.target.value)} aria-invalid={!PLATE_RE.test(plateVal)} className="max-w-48 font-bold tracking-widest uppercase" />
           </Field>
@@ -238,6 +286,31 @@ export function CaseCard({ c, batchId, cfg, status, onSubmitted, onNeedsLogin })
         </AlertDialog>
       </CardContent>
     </Card>
+  );
+}
+
+// Metres between two WGS84 points (equirectangular is plenty at street scale).
+function distanceM(lat1, lon1, lat2, lon2) {
+  const k = Math.PI / 180;
+  const x = (lon2 - lon1) * k * Math.cos(((lat1 + lat2) / 2) * k);
+  return Math.hypot(x, (lat2 - lat1) * k) * 6371000;
+}
+
+function AddressCheck({ geo, stale, typed, onUse }) {
+  if (geo.state === 'checking') return <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Loader2 className="size-3.5 animate-spin" /> Tikrinama tvarkaumiesta.lt…</p>;
+  if (stale || geo.state === 'idle') return null;
+  if (geo.state === 'unavailable') return <p className="text-xs text-muted-foreground">Adreso patikrinti nepavyko – bus siunčiamas kaip įvestas.</p>;
+  if (geo.state === 'bad') return <p className="text-xs text-destructive">{geo.g.problem}</p>;
+  const { g } = geo;
+  if (g.address === typed) {
+    return <p className="flex items-center gap-1.5 text-xs text-success"><CheckCircle2 className="size-3.5" /> Atpažinta{!g.houseNumber && <span className="text-warning"> – be namo numerio</span>}</p>;
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+      <span className="text-muted-foreground">tvarkaumiesta.lt atpažino:</span> <b>{g.address}</b>
+      <Button type="button" variant="outline" size="sm" className="h-6 px-2 text-xs" onClick={onUse}>Naudoti</Button>
+      <span className="basis-full text-muted-foreground">Pateikiant bus siunčiamas atpažintas adresas.</span>
+    </div>
   );
 }
 

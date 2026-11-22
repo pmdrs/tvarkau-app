@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { activeProvider, aiReady, aiStatus, analyzeIncident, checkKeyFormat, PROVIDERS, providerConfig, verifyProvider } from './ai.mjs';
-import { reverseGeocode } from './geo.mjs';
+import { distanceM, geocodeAddress, reverseGeocode } from './geo.mjs';
 import { groupIncidents, processPhoto, summarize } from './photos.mjs';
 import { log } from './log.mjs';
 import { deleteAppKey, saveAppKey, vilniusCredsSaved } from './secrets.mjs';
@@ -192,20 +192,42 @@ app.get('/api/me', async (_req, res) => {
   }
 });
 
+// Checks a typed address the way tvarkaumiesta.lt does (its own geocoding endpoint).
+app.post('/api/geocode', async (req, res) => {
+  const address = req.body?.address;
+  if (typeof address !== 'string' || address.length > 200) return res.status(400).json({ found: false });
+  const g = await geocodeAddress(address);
+  res.json(g ? { found: true, ...g } : { found: false });
+});
+
 app.post('/api/submit', async (req, res) => {
-  const { batchId, caseId, time, address, lat, lon, plate, description, photoIdx, violations = [], ackOld } = req.body || {};
+  let { batchId, caseId, time, address, lat, lon, plate, description, photoIdx, violations = [], ackOld } = req.body || {};
   const batch = batches.get(batchId);
   if (!batch) return res.status(410).json({ error: 'Sesija pasibaigė – įkelkite nuotraukas iš naujo.' });
   const p = String(plate || '').toUpperCase().replace(/\s+/g, '');
   if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(time || '')) return res.status(400).json({ error: 'Neteisinga data ar laikas' });
   if (!PLATE_RE.test(p)) return res.status(400).json({ error: 'Neteisingas valstybinis numeris' });
-  if (!address?.trim()) return res.status(400).json({ error: 'Nenurodytas adresas' });
+  if (typeof address !== 'string' || !address.trim()) return res.status(400).json({ error: 'Nenurodytas adresas' });
   if (!description?.trim() || description.length > 1000) return res.status(400).json({ error: 'Aprašymas tuščias arba ilgesnis nei 1000 simbolių' });
   if (ageDays(time) > MAX_AGE_DAYS && !ackOld) {
     return res.status(409).json({ error: `Pažeidimas senesnis nei ${MAX_AGE_DAYS} d. – VMSA tokio pranešimo nenagrinės. Patvirtinkite, jei vis tiek teikiate.` });
   }
   const photos = (photoIdx || []).map(i => batch.photos[i]).filter(Boolean);
   if (!photos.length) return res.status(400).json({ error: 'Nepasirinkta nė viena nuotrauka' });
+  // Normalise the address and keep the coordinates consistent with it: EXIF GPS stays
+  // when it is near the address, otherwise (typed address, no GPS) the address point wins.
+  if (address.length > 200) return res.status(400).json({ error: 'Adresas per ilgas' });
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) [lat, lon] = [null, null];
+  const g = await geocodeAddress(address);
+  if (g && !g.ok) return res.status(400).json({ error: `${g.problem} Įvesta: „${address.trim()}“.` });
+  if (g) {
+    const far = lat == null || lon == null ? null : distanceM(lat, lon, g.lat, g.lon);
+    log.info('submit', 'address checked', { typed: address.trim(), address: g.address, exifDistM: far ?? '-' });
+    address = g.address;
+    if (far == null || far > 150) [lat, lon] = [g.lat, g.lon];
+  } else {
+    log.warn('submit', 'address check unavailable, sending as typed', { typed: address.trim() });
+  }
   // Stages: session → upload → id → archive → done | error
   res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' });
   const send = ev => res.write(JSON.stringify(ev) + '\n');

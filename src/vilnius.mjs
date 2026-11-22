@@ -285,16 +285,52 @@ export async function submitReport({ time, address, lat, lon, plate, description
     files: jpegs.map(b => b.toString('base64')),
     serial_number: Math.floor(Date.now() / 1000),
   };
+  log.info('submit', 'registering', requestSummary(body));
   const r = await fetch(`${API}problems/register`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', user_token: user.user_token, 'User-Agent': UA },
     body: JSON.stringify(body),
   });
   const txt = await r.text();
-  if (!r.ok) throw new Error(`tvarkaumiesta.lt atmetė pranešimą (HTTP ${r.status}): ${txt.slice(0, 300)}`);
+  if (!r.ok) {
+    log.error('submit', `register → HTTP ${r.status}`, { response: rejectionText(txt, Infinity) });
+    throw new Error(`tvarkaumiesta.lt atmetė pranešimą (HTTP ${r.status}): ${rejectionText(txt)}`);
+  }
   const data = (() => { try { return JSON.parse(txt)?.data; } catch { return null; } })();
   onStage('id');
   return { id: data?.id ?? (await latestReportId(user)), message: data?.successMessage || null };
+}
+
+// The 422 body echoes every submitted parameter (base64 photos included) before the
+// validation errors, so a plain slice hides the useful part. Drop the echo of bulky
+// fields, and applicant details and tokens (this text reaches docker logs and the UI).
+function rejectionText(txt, max = 1500) {
+  try {
+    const j = JSON.parse(txt);
+    const p = j.parameters;
+    if (p && typeof p === 'object') {
+      if (Array.isArray(p.files)) p.files = `[${p.files.length} nuotr.]`;
+      for (const k of Object.keys(p)) if (/^reporter_|token/i.test(k)) delete p[k];
+      delete p.description;
+      delete p.delete_files;
+    }
+    return JSON.stringify(j).slice(0, max);
+  } catch {
+    return txt.slice(0, max);
+  }
+}
+
+// What we send, minus photos and applicant details (only whether each is filled).
+function requestSummary(body) {
+  const { files, description, reporter_name, reporter_email, reporter_address, reporter_phone, ...rest } = body;
+  return {
+    ...rest,
+    delete_files: JSON.stringify(rest.delete_files),
+    descLen: description.length,
+    files: files.map(f => Math.round(f.length * 3 / 4 / 1024) + 'kB').join(','),
+    reporter: Object.entries({ name: reporter_name, email: reporter_email, address: reporter_address, phone: reporter_phone })
+      .map(([k, v]) => `${k}:${v ? 'yes' : 'EMPTY'}`).join(','),
+  };
 }
 
 async function latestReportId(user) {
