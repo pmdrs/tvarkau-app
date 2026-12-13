@@ -76,11 +76,16 @@ function pageError(html) {
   return m ? m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200) : '';
 }
 
-// Builds the query of the "stay logged in?" form, or null if the page is something else.
+// Builds the fields of the "stay logged in?" form, or null if the page is something else.
+// `params.post` tells whether the form is POST (since 2026-12 when it follows the consent
+// page) or the older GET form.
 function stayLoggedForm(html, stayLogged) {
-  const m = html.match(/<form[^>]*action="https:\/\/login\.vilnius\.lt\/oauth\/authorize"[^>]*>([\s\S]*?)<\/form>/i);
-  if (!m || !/name="loggedin_choice"/.test(m[1])) return null;
+  const m = [...html.matchAll(/(<form[^>]*action="https:\/\/login\.vilnius\.lt\/oauth\/authorize"[^>]*>)([\s\S]*?)<\/form>/gi)]
+    .find(f => /name="loggedin_choice"/.test(f[2]));
+  if (!m) return null;
+  m[1] = m[2];
   const params = new URLSearchParams();
+  params.post = /method="post"/i.test(m[0].match(/<form[^>]*>/i)[0]);
   const attr = (tag, a) => (tag.match(new RegExp(`\\b${a}="([^"]*)"`, 'i')) || [])[1];
   const radios = new Map();
   for (const [tag] of m[1].matchAll(/<input\b[^>]*>/gi)) {
@@ -95,6 +100,31 @@ function stayLoggedForm(html, stayLogged) {
   }
   for (const [name, value] of radios) params.set(name, value);
   return params;
+}
+
+// OAuth consent page ("Leisti" / "Atšaukti"): two POST forms to /oauth/authorize, the deny
+// one carrying _method=DELETE. Returns the approve form's fields, or null if not that page.
+function consentForm(html) {
+  const attr = (tag, a) => (tag.match(new RegExp(`\\b${a}="([^"]*)"`, 'i')) || [])[1];
+  for (const [, open, body] of html.matchAll(/(<form\b[^>]*>)([\s\S]*?)<\/form>/gi)) {
+    if (!/method="post"/i.test(open) || !/action="https:\/\/login\.vilnius\.lt\/oauth\/authorize"/i.test(open)) continue;
+    if (/name="_method"[^>]*value="delete"|value="delete"[^>]*name="_method"/i.test(body)) continue;
+    if (!/name="client_id"/i.test(body)) continue;
+    const params = new URLSearchParams();
+    for (const [tag] of body.matchAll(/<input\b[^>]*>/gi)) {
+      const name = attr(tag, 'name');
+      if (!name) continue;
+      const type = (attr(tag, 'type') || 'text').toLowerCase();
+      if ((type === 'checkbox' || type === 'radio') && !/\bchecked\b/i.test(tag)) continue;
+      params.append(name, (attr(tag, 'value') ?? '').replace(/&amp;/g, '&'));
+    }
+    for (const [tag] of body.matchAll(/<button\b[^>]*>/gi)) {
+      const name = attr(tag, 'name');
+      if (name) params.append(name, (attr(tag, 'value') ?? '').replace(/&amp;/g, '&'));
+    }
+    return params;
+  }
+  return null;
 }
 
 // Structure of an unexpected page for the log: no field values, only names and labels.
@@ -147,13 +177,33 @@ async function login(username, password, { remember = true } = {}) {
   // Interstitial "stay logged in?" page: a GET form back to /oauth/authorize with the
   // OAuth params, a `loggedin_choice` field and a `stay_logged` checkbox. Submit it like
   // the "Tęsti" button would, ticking stay_logged only when the user chose "Likti prisijungus".
-  if (/login\.vilnius\.lt\/oauth\/authorize/.test(done.url) && done.res.status === 200) {
+  // Then possibly an OAuth consent page ("Leisti"): POST the approve form, as the user's
+  // own click would. Either page can come first, so check up to a few times.
+  for (let i = 0; i < 3 && /login\.vilnius\.lt\/oauth\/authorize/.test(done.url) && done.res.status === 200; i++) {
     const html = await done.res.clone().text();
     const form = stayLoggedForm(html, remember);
     if (form) {
-      log.info('login', 'answering stay-logged-in choice', { stayLogged: remember, fields: [...form.keys()].join(',') });
-      done = await follow(jar, `https://login.vilnius.lt/oauth/authorize?${form}`, { headers: { Referer: done.url } }, stopAt);
+      log.info('login', 'answering stay-logged-in choice', { stayLogged: remember, post: form.post, fields: [...form.keys()].join(',') });
+      done = form.post
+        ? await follow(jar, 'https://login.vilnius.lt/oauth/authorize', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded', Referer: done.url, Origin: 'https://login.vilnius.lt' },
+            body: form,
+          }, stopAt)
+        : await follow(jar, `https://login.vilnius.lt/oauth/authorize?${form}`, { headers: { Referer: done.url } }, stopAt);
+      continue;
     }
+    const consent = consentForm(html);
+    if (consent) {
+      log.info('login', 'approving OAuth consent (Leisti)', { fields: [...consent.keys()].join(',') });
+      done = await follow(jar, 'https://login.vilnius.lt/oauth/authorize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Referer: done.url, Origin: 'https://login.vilnius.lt' },
+        body: consent,
+      }, stopAt);
+      continue;
+    }
+    break;
   }
 
   if (!done.url.startsWith(`${SITE}/authorized`)) {
